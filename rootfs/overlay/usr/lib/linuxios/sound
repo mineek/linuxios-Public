@@ -1,0 +1,7 @@
+#!/bin/sh
+# Started with the desktop, since there is no systemd to do it.
+F=/usr/lib/linuxios/lxfront
+$F pipewire &
+sleep .3
+wireplumber &
+exec $F pipewire-pulse

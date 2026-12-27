@@ -1,0 +1,108 @@
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.h b/src/kosmickrisp/bridge/mtl_command_queue.h
+index 11b2ba2..3a05b3e 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.h
++++ b/src/kosmickrisp/bridge/mtl_command_queue.h
+@@ -7,6 +7,7 @@
+ #ifndef MTL_COMMAND_QUEUE_H
+ #define MTL_COMMAND_QUEUE_H 1
+ 
++#include <stdbool.h>
+ #include "mtl_types.h"
+ 
+ #include <stdint.h>
+@@ -32,6 +33,9 @@ void mtl_signal_event(mtl_command_queue *queue, mtl_event *event,
+ void mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event,
+                         uint64_t value);
+ 
++bool mtl_queues_paused(void);
++void kk_linuxios_pause(bool pause);
++
+ void mtl_command_queue_commit(mtl_command_queue *queue,
+                               mtl_command_buffer **command_buffers,
+                               uint32_t count, mtl_commit_options *options);
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb..e058fe2 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -6,6 +6,9 @@
+ 
+ #include "mtl_command_queue.h"
+ 
++#include <pthread.h>
++#include <stdbool.h>
++
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
+ 
+@@ -96,6 +99,35 @@
+    }
+ }
+ 
++/* iOS fails what an app gives the GPU while it is in the background, and the
++ * device would count as lost. So work waits until the app is back. */
++static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
++static bool paused;
++static unsigned running;
++
++bool
++mtl_queues_paused(void)
++{
++   pthread_mutex_lock(&gate);
++   bool p = paused;
++   pthread_mutex_unlock(&gate);
++   return p;
++}
++
++/* Returns once the GPU is done, or after a second. */
++__attribute__((visibility("default"))) void
++kk_linuxios_pause(bool pause)
++{
++   struct timespec second = {.tv_sec = 1};
++   pthread_mutex_lock(&gate);
++   paused = pause;
++   pthread_cond_broadcast(&gate_changed);
++   while (paused && running &&
++          !pthread_cond_timedwait_relative_np(&gate_changed, &gate, &second)) {}
++   pthread_mutex_unlock(&gate);
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+@@ -105,6 +137,19 @@
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+       id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+       MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
++      if (!opt)
++         opt = [[MTL4CommitOptions new] autorelease];
++      [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
++         pthread_mutex_lock(&gate);
++         running--;
++         pthread_cond_broadcast(&gate_changed);
++         pthread_mutex_unlock(&gate);
++      }];
++      pthread_mutex_lock(&gate);
++      while (paused)
++         pthread_cond_wait(&gate_changed, &gate);
++      running++;
++      pthread_mutex_unlock(&gate);
+       [q commit:cmds count:count options:opt];
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index fdecc64..b3bbb2c 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -567,6 +567,11 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
+       VkResult status = vk_device_check_status(&dev->vk);
+       if (status != VK_SUCCESS)
+          return status;
++
++      if (mtl_queues_paused()) {
++         os_time_sleep(10000);
++         abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
++      }
+    }
+ 
+    return vk_device_set_lost(&dev->vk, "query timeout");

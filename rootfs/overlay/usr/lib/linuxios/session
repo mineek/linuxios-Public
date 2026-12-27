@@ -1,0 +1,54 @@
+#!/bin/sh
+# session USER setup|desktop: runs one login of USER and returns when it ends.
+L=/usr/lib/linuxios
+user=$1 kind=$2
+if [ "$3" != inner ]; then
+    uid=$(id -u "$user")
+    install -d -m 700 -o "$user" "/run/user/$uid"
+    home=$(getent passwd "$user" | cut -d: -f6)
+    [ ! -r /etc/default/locale ] || . /etc/default/locale
+    log=/var/log/linuxios-session.log
+    [ ! -s $log ] || mv $log $log.old
+    install -m 640 -o "$user" /dev/null $log
+    # A new process group, so that everything can be stopped at the end.
+    setsid env -i PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games" HOME="$home" USER="$user" LOGNAME="$user" \
+        SHELL="$(getent passwd "$user" | cut -d: -f7)" LANG="${LANG:-C.UTF-8}" LANGUAGE="$LANGUAGE" XDG_RUNTIME_DIR="/run/user/$uid" \
+        XDG_SESSION_TYPE=wayland XDG_SEAT=seat0 XDG_SESSION_CLASS=user LX_DEBUG="$LX_DEBUG" \
+        setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups $L/session "$user" "$kind" inner > $log 2>&1 &
+    wait $!
+    pkill -TERM -u "$user" -s "$!" 2>/dev/null
+    rm -rf "/run/user/$uid"
+    exit
+fi
+
+cd "$HOME"
+. $L/environment
+eval "$(grep -E '^(WIDTH|HEIGHT|SCALE)=[0-9.]+$' /run/linuxios/device)"
+export LX_WIDTH=$(awk "BEGIN {printf \"%d\", $WIDTH / $SCALE + .5}") LX_HEIGHT=$(awk "BEGIN {printf \"%d\", $HEIGHT / $SCALE + .5}") LX_SCALE=$SCALE
+# KWin remembers a scale per output and assumes 1 for one it has not seen.
+if [ ! -s .config/kwinoutputconfig.json ]; then
+    mkdir -p .config
+    printf '[{"name":"outputs","data":[{"connectorName":"WL-0","scale":%s}]},{"name":"setups","data":[]}]\n' "$SCALE" > .config/kwinoutputconfig.json
+fi
+rm -f "$XDG_RUNTIME_DIR/lx-0"*
+$L/lxfront $L/lxdisplay lx-0 &
+display=$!
+i=0
+while [ ! -S "$XDG_RUNTIME_DIR/lx-0" ] && [ $i -lt 500 ]; do sleep .01; i=$((i + 1)); done
+export WAYLAND_DISPLAY=lx-0
+if [ "$kind" = setup ]; then
+    export QT_QUICK_CONTROLS_STYLE=org.kde.desktop
+    run="--no-global-shortcuts --exit-with-session $L/setup-session"
+else
+    export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE DESKTOP_SESSION=plasma
+    export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 KDE_SESSION_UID=$(id -u) QT_WAYLAND_RECONNECT=1
+    export XDG_MENU_PREFIX=plasma- QT_AUTO_SCREEN_SCALE_FACTOR=0
+    # what the global theme sets, below the user's own settings
+    mkdir -p "$HOME/.config/kdedefaults"
+    export XDG_CONFIG_DIRS="$HOME/.config/kdedefaults:$XDG_CONFIG_DIRS"
+    run="--xwayland --exit-with-session $L/desktop"
+fi
+# KWin and Xwayland draw in software without Mesa; do not load it into them.
+dbus-run-session -- env PATH="$L/kwin:$PATH" GBM_BACKENDS_PATH=/nonexistent __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null $L/lxfront kwin_wayland \
+    --wayland-display lx-0 --width "$LX_WIDTH" --height "$LX_HEIGHT" --scale "$LX_SCALE" --no-lockscreen $run
+kill $display

@@ -1,0 +1,23 @@
+# Sourced by session. iOS does not let a program create machine code, so every
+# JIT compiler has to use its interpreter, which is itself precompiled.
+export QV4_FORCE_INTERPRETER=1 QT_ENABLE_REGEXP_JIT=0 PCRE2_NO_JIT=1 JavaScriptCoreUseJIT=0 LUAJIT_OFF=1
+export QT_QUICK_BACKEND=software KWIN_COMPOSE=Q
+# OpenGL runs on Vulkan (Zink), and Vulkan in the app (/usr/lib/linuxios/libvulkan_linuxios.so).
+if grep -qx GPU=1 /run/linuxios/device; then export MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=1 ZINK_DEBUG=quiet
+else export GALLIUM_DRIVER=softpipe LIBGL_ALWAYS_SOFTWARE=1; fi
+# The desktop draws with the CPU; without this every Qt program loads Mesa.
+export QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=none QT_XCB_GL_INTEGRATION=none
+export QML_DISK_CACHE_PATH="$HOME/.cache/qmlcache"
+export XDG_CONFIG_DIRS=/usr/lib/linuxios/xdg:/etc/xdg XDG_DATA_DIRS=/usr/local/share:/usr/share
+export MOZ_ENABLE_WAYLAND=1
+export QT_LOGGING_RULES="*.debug=false"
+# There is no seccomp here, and Firefox refuses to go on without it.
+export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
+export MOZ_CRASHREPORTER_DISABLE=1
+# Every arena reserves 64 MB of the address space that all processes share.
+export MALLOC_ARENA_MAX=1
+# Portals serve sandboxed apps, which cannot run here.
+export QT_NO_XDG_DESKTOP_PORTAL=1 GTK_USE_PORTAL=0
+export NO_AT_BRIDGE=1 GTK_A11Y=none
+# See src/touch/touch.cpp.
+export QT_QPA_GENERIC_PLUGINS=linuxios

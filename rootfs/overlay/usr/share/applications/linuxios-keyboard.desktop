@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=iOS Keyboard
+Comment=Type with the on-screen keyboard of this device
+Exec=/usr/lib/linuxios/lxinput
+Icon=input-keyboard-virtual
+NoDisplay=true
+X-KDE-Wayland-VirtualKeyboard=true
+X-KDE-Wayland-Interfaces=zwp_input_method_v1,zwp_input_panel_v1

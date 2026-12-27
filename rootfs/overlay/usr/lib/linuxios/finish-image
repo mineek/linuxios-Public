@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+# The packages in the image are precompiled in the app. An upgraded copy would
+# work but run interpreted, so these change with the app instead.
+dpkg-query -Wf '${Package} ${db:Status-Status}\n' | awk '$2 == "installed" {print $1}' | xargs apt-mark hold >/dev/null
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/debconf/*-old /tmp/* /etc/machine-id /var/lib/dbus/machine-id /src
+: > /etc/machine-id
+mkdir -p /var/lib/linuxios /var/log/apt
+sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+locale-gen >/dev/null
+echo LANG=en_US.UTF-8 > /etc/default/locale
+fc-cache -s
+# With a file capability KWin would run in secure mode, without the settings in environment.
+setcap -r /usr/bin/kwin_wayland
+# D-Bus clears the environment of the system services it starts.
+sed -i 's|^Exec=/|Exec=/usr/bin/env MALLOC_ARENA_MAX=1 /|' /usr/share/dbus-1/system-services/*.service
+# Started on demand by anyone who looks for them; none has a use here.
+cd /usr/share/dbus-1/services
+rm -f org.freedesktop.portal.* org.freedesktop.impl.portal.* org.a11y.Bus.service org.kde.KSplash.service
+printf 'Defaults env_keep += "MALLOC_ARENA_MAX"\n' > /etc/sudoers.d/linuxios
+chmod 440 /etc/sudoers.d/linuxios
+# A long press on the wallpaper is too easily made by accident to rearrange the
+# desktop; its menu can still do it.
+f=/usr/share/plasma/plasmoids/org.kde.desktopcontainment/contents/ui/main.qml
+sed -i 's/\.AfterPressAndHold/.Manual/' $f
+grep -q 'AppletsLayout.Manual' $f

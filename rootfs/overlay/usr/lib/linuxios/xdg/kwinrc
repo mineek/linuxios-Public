@@ -1,0 +1,10 @@
+[Wayland]
+InputMethod=/usr/share/applications/linuxios-keyboard.desktop
+VirtualKeyboardEnabled=true
+
+[Plugins]
+blurEnabled=false
+contrastEnabled=false
+
+[Windows]
+BorderlessMaximizedWindows=true

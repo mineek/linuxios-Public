@@ -1,0 +1,32 @@
+#!/bin/sh
+# Process 1. The app has mounted /proc and /dev/pts and written
+# /run/linuxios/device (LANG, TZ, KEYBOARD, WIDTH, HEIGHT, SCALE, GPU).
+L=/usr/lib/linuxios
+export MALLOC_ARENA_MAX=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+[ -d /run/linuxios ] || mkdir -p /run/linuxios
+$L/lxstage 1
+rm -rf /run/dbus /run/user /tmp/.X11-unix /tmp/.ICE-unix
+mkdir -p /run/dbus /run/user /run/lock /tmp/.X11-unix /tmp/.ICE-unix
+chmod 1777 /tmp /tmp/.X11-unix /tmp/.ICE-unix /run/lock
+[ -s /etc/hostname ] || echo debian > /etc/hostname
+[ -s /etc/hosts ] || printf '127.0.0.1 localhost\n::1 localhost ip6-localhost\n127.0.1.1 %s\n' "$(cat /etc/hostname)" > /etc/hosts
+hostname -F /etc/hostname
+[ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id
+dbus-daemon --system --fork --nopidfile
+$L/lxaudio /run/linuxios/audio &
+[ ! -s /run/linuxios/run.root ] || sh /run/linuxios/run.root > /tmp/root.log 2>&1 &   # tests
+
+fails=0
+while :; do
+    start=$(date +%s)
+    if [ -s /var/lib/linuxios/user ]; then
+        user=$(cat /var/lib/linuxios/user)
+        $L/session "$user" desktop
+    else
+        $L/session root setup
+    fi
+    # Logging out starts a new session. Give up when it only fails.
+    if [ $(($(date +%s) - start)) -lt 10 ]; then fails=$((fails + 1)); else fails=0; fi
+    if [ $fails -ge 4 ]; then $L/lxstage 4; sleep 5; fi
+done

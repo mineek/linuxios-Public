@@ -1,0 +1,85 @@
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -73,6 +73,50 @@
+    return map[swizzle];
+ }
+ 
++/* Metal ends the process for a view that its texture does not have. Fit it. */
++static void
++fit_texture_view(id<MTLTexture> tex, MTLTextureViewDescriptor *desc)
++{
++   MTLTextureType type = desc.textureType;
++   NSUInteger levels = tex.mipmapLevelCount, slices = tex.arrayLength;
++   if (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray)
++      slices *= 6;
++
++   NSRange level = desc.levelRange, slice = desc.sliceRange;
++   level.location = MIN(level.location, levels - 1);
++   level.length = MAX(MIN(level.length, levels - level.location), 1);
++   slice.location = MIN(slice.location, slices - 1);
++   slice.length = MAX(MIN(slice.length, slices - slice.location), 1);
++
++   if (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) {
++      if (slice.length < 6)
++         type = MTLTextureType2DArray;
++      else
++         slice.length = type == MTLTextureTypeCube ? 6 : slice.length / 6 * 6;
++   } else if (type != MTLTextureType2DArray && type != MTLTextureType2DMultisampleArray &&
++              type != MTLTextureType1DArray) {
++      slice.length = 1;
++   }
++
++   if (NSEqualRanges(level, desc.levelRange) && NSEqualRanges(slice, desc.sliceRange) &&
++       type == desc.textureType)
++      return;
++
++   static int reports;
++   if (reports < 10) {
++      reports++;
++      fprintf(stderr, "kosmickrisp: view (type %d format %d levels %d+%d slices %d+%d) does not fit "
++              "texture (type %d format %d, %dx%dx%d, %d levels, %d slices)\n",
++              (int)desc.textureType, (int)desc.pixelFormat, (int)desc.levelRange.location,
++              (int)desc.levelRange.length, (int)desc.sliceRange.location, (int)desc.sliceRange.length,
++              (int)tex.textureType, (int)tex.pixelFormat, (int)tex.width, (int)tex.height,
++              (int)tex.depth, (int)levels, (int)slices);
++   }
++   desc.textureType = type;
++   desc.levelRange = level;
++   desc.sliceRange = slice;
++}
++
+ mtl_texture *
+ mtl_new_texture_view_with(mtl_texture *texture, const struct kk_view_layout *layout, bool swizzle)
+ {
+@@ -94,6 +138,9 @@
+          desc.minLOD = layout->min_lod_clamp;
+       }
+ #endif
++      if (tex == nil)
++         return nil;
++      fit_texture_view(tex, desc);
+       return [tex newTextureViewWithDescriptor:desc];
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -109,6 +109,17 @@
+       const struct kk_va_format *supported_format = kk_get_va_format(p_format);
+       assert(supported_format);
+ 
++      /* Metal ends the process for these */
++      if (!util_format_is_depth_or_stencil(p_format) &&
++          util_format_get_blocksize(p_format) !=
++             util_format_get_blocksize(plane->layout.format.pipe)) {
++         fprintf(stderr, "kosmickrisp: view of format %s for an image of %s\n",
++                 util_format_short_name(p_format),
++                 util_format_short_name(plane->layout.format.pipe));
++         kk_image_view_finish(dev, view);
++         return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
++
+       struct kk_view_layout view_layout = {
+          .view_type = remove_1d_view_types(view->vk.view_type),
+          .sample_count_sa = plane->layout.sample_count_sa,

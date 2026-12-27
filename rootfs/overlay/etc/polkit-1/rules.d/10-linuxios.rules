@@ -1,0 +1,7 @@
+// Password dialogs need a login manager, which does not exist here. The owner
+// of the device may install software and change system settings; everything
+// else that asks for an administrator is refused; use sudo for that.
+polkit.addRule(function(action, subject) {
+    if (subject.isInGroup("sudo") && /^org\.(freedesktop\.(packagekit|accounts|timedate1|locale1|hostname1)|kde\.(fontinst|kcontrol\.kcmclock|localegenhelper|ksysguard))\./.test(action.id))
+        return polkit.Result.YES;
+});

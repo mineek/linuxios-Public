@@ -1,0 +1,74 @@
+# Builds the app from the source of a release and publishes the ipa.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Debian image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          tools/image.sh image
+          zstd -q -T0 -5 --rm image/rootfs.tar
+          ls -lh image
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image
+          compression-level: 0
+          retention-days: 1
+
+  app:
+    name: App
+    needs: image
+    runs-on: xcode-27
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+          brew install meson ninja lld libarchive llvm libclc spirv-llvm-translator spirv-tools bison pkgconf zstd
+          df -h /
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+          path: build/system
+      - name: Build
+        run: |
+          xcodebuild -version
+          zstd -q -d --rm build/system/rootfs.tar.zst
+          HAVE_IMAGE=1 PLATFORMS=iphoneos:16.0 tools/build.sh ipa
+          df -h /
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mv build/Linuxios.ipa "Linuxios-$version.ipa"
+          shasum -a 256 "Linuxios-$version.ipa" > "Linuxios-$version.ipa.sha256"
+          cat > notes.md <<X
+          Download \`Linuxios-$version.ipa\` and install it with a tool that signs it with your
+          Apple ID, such as Sideloadly or AltStore. See the
+          [README](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#install).
+
+          Firefox in this build uses Debian's own library, so tabs can crash more easily.
+          There is no support for this project.
+          X
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Linuxios $version" --notes-file notes.md \
+            "Linuxios-$version.ipa" "Linuxios-$version.ipa.sha256"

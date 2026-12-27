@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=3D Test (OpenGL)
+Comment=Shows that the graphics processor is in use
+Exec=/usr/lib/linuxios/demo/glxgears
+Icon=applications-games
+Categories=System;
+Actions=vulkan;
+
+[Desktop Action vulkan]
+Name=Vulkan
+Exec=/usr/lib/linuxios/demo/vkcube --wsi wayland

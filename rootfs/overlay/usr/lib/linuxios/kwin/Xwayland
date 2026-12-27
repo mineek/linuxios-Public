@@ -1,0 +1,3 @@
+#!/bin/sh
+# KWin starts the first Xwayland in PATH: this one.
+exec /usr/lib/linuxios/lxfront /usr/bin/Xwayland "$@"

@@ -1,0 +1,58 @@
+#!/bin/sh
+# The Plasma session, run by KWin with DISPLAY and WAYLAND_DISPLAY set. Does what
+# startplasma-wayland and plasma_session do, without leaving three large idle
+# programs behind.
+L=/usr/lib/linuxios
+unset GBM_BACKENDS_PATH __EGL_VENDOR_LIBRARY_FILENAMES   # only meant for KWin
+PATH=${PATH#$L/kwin:}
+# Language and formats chosen in System Settings
+if [ -s "$HOME/.config/plasma-localerc" ]; then
+    eval "$(sed -nE 's/^(LANG|LANGUAGE|LC_[A-Z]+)=([A-Za-z0-9_.@:-]+)$/export \1=\2/p' "$HOME/.config/plasma-localerc")"
+fi
+for f in "$HOME"/.config/plasma-workspace/env/*.sh; do [ ! -r "$f" ] || . "$f"; done
+dbus-update-activation-environment --all
+
+# The shell needs the database of applications; kded only keeps it up to date.
+ls "$HOME"/.cache/ksycoca6_* >/dev/null 2>&1 || kbuildsycoca6
+theme=$(kreadconfig6 --file kdeglobals --group KDE --key LookAndFeelPackage --default org.kde.breeze.desktop)
+if [ "$(head -n 1 "$HOME/.config/kdedefaults/package" 2>/dev/null)" != "$theme" ]; then
+    plasma-apply-lookandfeel --apply "$theme"
+    printf %s "$theme" > "$HOME/.config/kdedefaults/package"
+fi
+kcminit_startup
+kded6 &
+(
+    # Bring the shell back if it crashes, unless it cannot start at all.
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        $L/lxfront plasmashell --no-respawn && break
+        sleep 1
+    done
+) &
+$L/sound &
+gdbus wait --session --timeout 30 org.kde.plasmashell
+$L/lxstage 3
+gdbus call --session -d org.kde.kcminit -o /kcminit -m org.kde.KCMInit.runPhase1 >/dev/null 2>&1
+
+# Other programs' autostart entries; the user's hide those of the system.
+# Plasma's own are above or have no use here.
+started=:
+for f in "$HOME"/.config/autostart/*.desktop /etc/xdg/autostart/*.desktop; do
+    [ -r "$f" ] || continue
+    name=${f##*/}
+    case $started in *:$name:*) continue;; esac
+    started=$started$name:
+    case $f in /etc/*) case $name in
+        org.kde.*|at-spi-*|baloo_file.*|gmenudbusmenuproxy.*|kaccess.*|kglobalacceld.*|polkit-kde-*|xembedsniproxy.*) continue;;
+    esac;; esac
+    entry=$(sed -n '/^\[Desktop Entry\]/,/^\[Desktop [^E]/p' "$f")
+    get() { printf '%s\n' "$entry" | sed -n "s/^$1=//p" | head -n 1; }
+    [ "$(get Hidden)" != true ] || continue
+    only=$(get OnlyShowIn) not=$(get NotShowIn) try=$(get TryExec)
+    case ";$only;" in ';;'|*';KDE;'*) ;; *) continue;; esac
+    case ";$not;" in *';KDE;'*) continue;; esac
+    [ -z "$try" ] || command -v "$try" >/dev/null || continue
+    cmd=$(get Exec | sed 's/%[a-zA-Z]//g')
+    [ -z "$cmd" ] || sh -c "$cmd" &
+done
+[ ! -s /run/linuxios/run ] || sh /run/linuxios/run > /tmp/run.log 2>&1 &   # tests
+wait

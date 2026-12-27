@@ -1,0 +1,514 @@
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1289,7 +1289,131 @@
+    .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+    .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2,
+ };
++
++/* The variable that a load or store of a whole vector goes to, and which of the
++ * vertices for an input. */
++static nir_variable *
++quads_gs_var(nir_src src, int *vertex)
++{
++   nir_deref_instr *deref = nir_src_as_deref(src);
++   *vertex = -1;
++   if (deref->deref_type == nir_deref_type_array) {
++      if (!nir_src_is_const(deref->arr.index))
++         return NULL;
++      *vertex = nir_src_as_uint(deref->arr.index);
++      deref = nir_deref_instr_parent(deref);
++   }
++   return deref && deref->deref_type == nir_deref_type_var ? deref->var : NULL;
++}
++
++/* Zink draws GL_QUADS with a GS that copies the 4 vertices to 2 triangles.
++ * Returns the vertices in the order they are emitted, or 0 if the shader does
++ * anything else. */
++static uint32_t
++kk_quads_gs_order(const nir_shader *nir)
++{
++   if (nir->info.gs.input_primitive != MESA_PRIM_LINES_ADJACENCY ||
++       nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP ||
++       nir->info.gs.vertices_out != 6 || nir->info.gs.invocations > 1 ||
++       nir->info.gs.active_stream_mask != 1 || nir->xfb_info)
++      return 0;
++
++   nir_function_impl *impl =
++      nir_shader_get_entrypoint((nir_shader *)nir);
++   if (nir_start_block(impl) != nir_impl_last_block(impl))
++      return 0;
++
++   uint32_t outputs = 0, order = 0;
++   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++      if (var->data.location != VARYING_SLOT_PRIMITIVE_ID) {
++         if (!glsl_type_is_vector_or_scalar(var->type) ||
++             var->data.location_frac)
++            return 0;
++         outputs++;
++      }
++   }
++
++   unsigned emitted = 0, ended = 0, stored = 0;
++   int current = -1;
++   nir_foreach_instr(instr, nir_start_block(impl)) {
++      if (instr->type == nir_instr_type_deref ||
++          instr->type == nir_instr_type_load_const)
++         continue;
++      if (instr->type != nir_instr_type_intrinsic)
++         return 0;
+ 
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_deref:
++      case nir_intrinsic_load_primitive_id:
++         break;
++      case nir_intrinsic_store_deref: {
++         int unused, vertex;
++         nir_variable *out = quads_gs_var(intr->src[0], &unused);
++         nir_instr *value = nir_def_instr(intr->src[1].ssa);
++         if (!out || unused >= 0 || out->data.mode != nir_var_shader_out ||
++             value->type != nir_instr_type_intrinsic)
++            return 0;
++         nir_intrinsic_instr *load = nir_instr_as_intrinsic(value);
++         if (out->data.location == VARYING_SLOT_PRIMITIVE_ID) {
++            if (load->intrinsic != nir_intrinsic_load_primitive_id)
++               return 0;
++            break;
++         }
++         if (load->intrinsic != nir_intrinsic_load_deref ||
++             nir_intrinsic_write_mask(intr) !=
++                nir_component_mask(glsl_get_vector_elements(out->type)))
++            return 0;
++         nir_variable *in = quads_gs_var(load->src[0], &vertex);
++         if (!in || in->data.mode != nir_var_shader_in || vertex < 0 ||
++             vertex > 3 || in->data.location != out->data.location ||
++             in->data.location_frac != out->data.location_frac ||
++             load->def.num_components != glsl_get_vector_elements(out->type) ||
++             (current >= 0 && vertex != current))
++            return 0;
++         current = vertex;
++         stored++;
++         break;
++      }
++      case nir_intrinsic_emit_vertex:
++         if (stored != outputs || current < 0 || emitted == 6)
++            return 0;
++         order |= (uint32_t)current << (4 * emitted++);
++         stored = 0;
++         current = -1;
++         break;
++      case nir_intrinsic_end_primitive:
++         if (emitted != 3 * ++ended)
++            return 0;
++         break;
++      default:
++         return 0;
++      }
++   }
++
++   return emitted == 6 && ended == 2 ? order : 0;
++}
++
++static void kk_msl_copy(struct msl_compile_data *dst,
++                        const struct msl_compile_data *src);
++
++/* The shader object for a GS that the pipeline does without */
++static struct kk_shader *
++kk_quads_gs(struct kk_device *dev, uint32_t order,
++            const VkAllocationCallbacks *pAllocator)
++{
++   struct kk_shader *gs = vk_shader_zalloc(
++      &dev->vk, &kk_shader_ops, MESA_SHADER_GEOMETRY, pAllocator, sizeof(*gs));
++   if (gs == NULL)
++      return NULL;
++   const struct msl_compile_data none = {.code = "", .entrypoint_name = ""};
++   gs->info.stage = MESA_SHADER_GEOMETRY;
++   gs->info.quads = order;
++   kk_msl_copy(&gs->msl_data[MESA_SHADER_GEOMETRY], &none);
++   kk_msl_copy(&gs->gs_main, &none);
++   return gs;
++}
++
+ VkResult
+ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+                       const VkAllocationCallbacks *alloc,
+@@ -1590,7 +1714,8 @@
+       }
+    }
+ 
+-   uint8_t topology = state->ia->primitive_topology;
++   uint8_t topology = info->quads ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
++                                  : state->ia->primitive_topology;
+    if (info->vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) {
+       /* TODO_KOSMICKRISP Hackity hack */
+       struct kk_shader *tesc = shaders[1];
+@@ -1902,6 +2027,31 @@
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    enum kk_feature_key features = kk_make_feature_key(enabled_features, pdev);
++
++   /* A GS that only splits quads costs compute passes and a new render pass
++    * for each draw. */
++   struct vk_shader_compile_info without_gs[2];
++   uint32_t quads = 0u;
++   struct vk_shader **all_shaders_out = shaders_out;
++   struct vk_shader *two_shaders_out[2];
++   if (state && shader_count == 3u && infos[0].stage == MESA_SHADER_VERTEX &&
++       infos[1].stage == MESA_SHADER_GEOMETRY &&
++       infos[2].stage == MESA_SHADER_FRAGMENT && !infos[0].nir->xfb_info &&
++       !(infos[2].nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) &&
++       !BITSET_TEST(infos[2].nir->info.system_values_read,
++                    SYSTEM_VALUE_PRIMITIVE_ID))
++      quads = kk_quads_gs_order(infos[1].nir);
++   if (quads) {
++      without_gs[0] = infos[0];
++      without_gs[0].next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT;
++      without_gs[0].nir->info.next_stage = MESA_SHADER_FRAGMENT;
++      without_gs[1] = infos[2];
++      without_gs[1].nir->info.prev_stage = MESA_SHADER_VERTEX;
++      ralloc_free(infos[1].nir);
++      infos = without_gs;
++      shader_count = 2u;
++      shaders_out = two_shaders_out;
++   }
+ 
+    /* Vulkan doesn't enforce a fragment shader to build pipelines. We may need
+     * to create one. */
+@@ -2023,6 +2173,8 @@
+ 
+          /* Memset the output array */
+          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++         if (quads)
++            memset(all_shaders_out, 0, 3u * sizeof(*all_shaders_out));
+ 
+          return result;
+       }
+@@ -2042,6 +2194,7 @@
+          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
+                                      local_size_threads, &s->pipeline.cs);
+    } else {
++      shaders[0]->info.quads = quads;
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
+ 
+@@ -2075,6 +2228,24 @@
+       memcpy(shaders_out, shaders, shader_count * sizeof(*shaders_out));
+    }
+ 
++   if (quads) {
++      struct kk_shader *gs = NULL;
++      if (result == VK_SUCCESS) {
++         gs = kk_quads_gs(dev, quads, pAllocator);
++         if (gs == NULL) {
++            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++            for (uint32_t i = 0; i < 2u; i++)
++               kk_shader_destroy(&dev->vk,
++                                 container_of(two_shaders_out[i], struct kk_shader, vk),
++                                 pAllocator);
++            memset(two_shaders_out, 0, sizeof(two_shaders_out));
++         }
++      }
++      all_shaders_out[0] = two_shaders_out[0];
++      all_shaders_out[1] = gs ? &gs->vk : NULL;
++      all_shaders_out[2] = two_shaders_out[1];
++   }
++
+    return result;
+ }
+ 
+@@ -2301,6 +2472,10 @@
+       else
+          kk_cmd_bind_graphics_shader(cmd, stages[i], shader);
+    }
++
++   if (cmd->state.shaders[MESA_SHADER_GEOMETRY] &&
++       cmd->state.shaders[MESA_SHADER_GEOMETRY]->info.quads)
++      kk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, NULL);
+ 
+    /* Transform feedback without a GS: the VS's generated pass-through GS is
+     * the geometry stage; drop it when the VS no longer needs one. */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -54,6 +54,11 @@
+    /* Required for fragment shader cull distance discards. */
+    uint8_t num_cull_distances;
+ 
++   /* Set when the GS only splits quads into triangles, as OpenGL drivers have
++    * it for GL_QUADS: 4 bits for each of the 6 vertices it emits. The pipeline
++    * has no GS then; draws use an index buffer instead. In the VS and the GS. */
++   uint32_t quads;
++
+    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
+    uint64_t outputs_written;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -884,6 +884,10 @@
+    struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+    if (gs)
+       return gs->info.gs.mode;
++
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (vs && vs->info.quads)
++      return MESA_PRIM_TRIANGLES;
+ 
+    return vk_topology_to_mesa(
+       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+@@ -1090,6 +1094,31 @@
+       .base = dev->heap->gpu + sizeof(struct poly_heap),
+       .size = size - sizeof(struct poly_heap),
+    };
++}
++
++/* The two ways zink splits a quad: for the first and for the last provoking
++ * vertex. The latter is rotated, as Metal's provoking vertex is the first. */
++#define KK_QUADS_FIRST 0x320210u
++#define KK_QUADS_LAST  0x213103u
++#define KK_QUAD_INDICES_COUNT (128u * 1024u)
++
++static void
++kk_init_quad_indices(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   if (kk_alloc_bo(dev, &dev->vk.base,
++                   2u * KK_QUAD_INDICES_COUNT * 6u * sizeof(uint32_t), 0,
++                   &dev->quad_indices) != VK_SUCCESS) {
++      dev->quad_indices = NULL;
++      return;
++   }
++
++   uint32_t *out = dev->quad_indices->cpu;
++   const uint32_t orders[2] = {KK_QUADS_FIRST, KK_QUADS_LAST};
++   for (uint32_t o = 0u; o < 2u; ++o)
++      for (uint32_t i = 0u; i < KK_QUAD_INDICES_COUNT; ++i)
++         for (uint32_t k = 0u; k < 6u; ++k)
++            *out++ = i * 4u + ((orders[o] >> (k * 4u)) & 3u);
+ }
+ 
+ static uint64_t
+@@ -1170,7 +1199,9 @@
+    bool indexed;
+    bool restart;
+    bool flatshade_first;
+-   uint8_t pad_[3];
++   /* Read the vertices of quads through kk_quad_indices */
++   bool quads;
++   uint8_t pad_[2];
+    uint32_t predicate_count;
+    enum kk_predicate_op predicate_op[2];
+    uint32_t draw_count;
+@@ -1788,6 +1819,91 @@
+ 
+    /* Intra-encoder barrier in case there's more pre-draw compute work after
+     * this. */
++   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
++                                    MTL_STAGE_DISPATCH,
++                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++
++   return true;
++}
++
++/* The vertices of the two triangles of a quad, with the provoking one first */
++static uint32_t
++kk_quads_order(uint32_t quads, bool flatshade_first)
++{
++   if (flatshade_first)
++      return quads;
++   uint32_t a = quads & 0xfffu, b = quads >> 12u;
++   a = ((a << 4u) | (a >> 8u)) & 0xfffu;
++   b = ((b << 4u) | (b >> 8u)) & 0xfffu;
++   return a | (b << 12u);
++}
++
++/* Whether a draw of quads can use the indices that are the same for all. If so,
++ * sets it up. */
++static bool
++kk_use_quad_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                    uint32_t order)
++{
++   if (data->indexed || data->indirect ||
++       (order != KK_QUADS_FIRST && order != KK_QUADS_LAST))
++      return false;
++   for (uint32_t i = 0u; i < data->draw_count; ++i)
++      if (data->draws[i].vertexCount / 4u > KK_QUAD_INDICES_COUNT)
++         return false;
++
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   util_call_once_data(&dev->quad_indices_once, kk_init_quad_indices, dev);
++   if (!dev->quad_indices)
++      return false;
++
++   const uint32_t size_B = KK_QUAD_INDICES_COUNT * 6u * sizeof(uint32_t);
++   data->index_buffer = (struct kk_addr_range){
++      .addr = dev->quad_indices->gpu + (order == KK_QUADS_LAST ? size_B : 0u),
++      .range = size_B,
++   };
++   data->index_buffer_el_size_B = sizeof(uint32_t);
++   data->quads = true;
++   data->prim = MESA_PRIM_TRIANGLES;
++   return true;
++}
++
++static bool
++kk_unroll_quads(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                uint32_t order)
++{
++   if (data->restart && data->indexed) {
++      /* Keeps the order of the vertices */
++      data->flatshade_first = true;
++      if (!kk_unroll_geometry(cmd, data))
++         return false;
++   }
++
++   if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
++      return false;
++
++   struct kk_ptr out_draws = kk_pool_alloc(
++      cmd, data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
++   if (unlikely(!out_draws.gpu))
++      return false;
++
++   struct libkk_unroll_quads_args info = {
++      .index_buffer = data->index_buffer.addr,
++      .heap = kk_heap(cmd),
++      .in_draw = data->indirect_command.addr,
++      .out_draw = out_draws.gpu,
++      .in_draw_stride_el = data->indirect_command.stride / sizeof(uint32_t),
++      .index_buffer_size_el =
++         data->indexed ? data->index_buffer.range / data->index_buffer_el_size_B
++                       : 0u,
++      .in_el_size_B = data->indexed ? data->index_buffer_el_size_B : 0u,
++      .order = order,
++   };
++
++   libkk_unroll_quads_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
++                             info);
++
++   kk_set_unrolled_draw(cmd, data, MESA_PRIM_TRIANGLES, out_draws.gpu);
++
+    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+@@ -2496,7 +2612,9 @@
+                                 : 0u;
+    } else {
+       VkDrawIndirectCommand draw_cmd = data->draws[draw_id];
+-      draw.grid = kk_grid_3d(draw_cmd.vertexCount, draw_cmd.instanceCount,
++      uint32_t count = data->quads ? draw_cmd.vertexCount / 4u * 6u
++                                   : draw_cmd.vertexCount;
++      draw.grid = kk_grid_3d(count, draw_cmd.instanceCount,
+                              draw_cmd.firstInstance);
+       draw.vertex_offset = draw_cmd.firstVertex;
+    }
+@@ -2526,7 +2644,14 @@
+    bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+-   bool draw_requires_unroll = requires_unroll(cmd, data);
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   uint32_t quads =
++      vs->info.quads ? kk_quads_order(vs->info.quads, data->flatshade_first) : 0u;
++   if (quads && kk_use_quad_indices(cmd, data, quads))
++      quads = 0u;
++
++   bool draw_requires_unroll =
++      !quads && !data->quads && requires_unroll(cmd, data);
+    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+        geom) {
+       /* Do a barrier here because the vertex shader is now executed as a
+@@ -2560,11 +2685,14 @@
+    if (draw_requires_unroll && !kk_unroll_geometry(cmd, data))
+       return;
+ 
++   if (quads && !kk_unroll_quads(cmd, data, quads))
++      return;
++
+    if (!geom && mesa_prim_has_adjacency(data->prim) &&
+        !kk_unroll_adjacency(cmd, data))
+       return;
+ 
+-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
++   if (draw_requires_unroll || quads || mesa_prim_has_adjacency(data->prim) ||
+        draw_was_predicated) {
+       /* Make the unrolled geometry or the indirect command visible to the
+        * vertex stage. Do this even when TESS/GS is active because that might
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -386,6 +386,8 @@
+    /* Geometry heap */
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
++   if (dev->quad_indices)
++      kk_destroy_bo(dev, dev->quad_indices);
+ 
+    if (dev->has_queue) {
+       kk_queue_finish(dev, &dev->queue);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -105,6 +105,10 @@
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
+ 
++   /* Indices that split quads into triangles (kk_shader_info.quads) */
++   struct kk_bo *quad_indices;
++   util_once_flag quad_indices_once;
++
+    bool gpu_capture_active;
+ };
+ 
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+--- a/src/kosmickrisp/libkk/kk_draws.cl
++++ b/src/kosmickrisp/libkk/kk_draws.cl
+@@ -103,6 +103,47 @@
+                        flatshade_first, mode, scratch);
+ }
+ 
++/* Splits quads into triangles. order has 4 bits for each of the 6 vertices. */
++KERNEL(1024)
++libkk_unroll_quads(uint64_t index_buffer, global struct poly_heap *heap,
++                   constant uint32_t *in_draw, global uint32_t *out_draw,
++                   uint32_t in_draw_stride_el, uint32_t index_buffer_size_el,
++                   uint32_t in_el_size_B, uint32_t order)
++{
++   uint tid = cl_local_id.x;
++   in_draw += cl_group_id.x * in_draw_stride_el;
++   out_draw += cl_group_id.x * 5;
++   uint quads = in_draw[0] / 4;
++
++   local uintptr_t out_ptr;
++   if (tid == 0) {
++      uint offset_B = poly_heap_alloc_offs(heap, quads * 6 * sizeof(uint32_t), 16);
++      uint vertex_offset_idx = in_el_size_B > 0 ? 3 : 2;
++      out_draw[0] = quads * 6;
++      out_draw[1] = in_draw[1];
++      out_draw[2] = offset_B / sizeof(uint32_t);
++      out_draw[3] = in_draw[vertex_offset_idx];
++      out_draw[4] = in_draw[vertex_offset_idx + 1];
++      out_ptr = (uintptr_t)((global uchar *)heap->base + offset_B);
++   }
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
++      index_buffer, index_buffer_size_el, in_draw[2], in_el_size_B,
++      nir_load_ro_sink_address_poly()));
++   uint in_range_el =
++      poly_index_buffer_range_el(index_buffer_size_el, in_draw[2]);
++
++   for (uint i = tid; i < quads; i += cl_local_size.x) {
++      for (uint k = 0; k < 6; ++k) {
++         uint id = (i * 4) + ((order >> (k * 4)) & 3);
++         poly_store_index(
++            out_ptr, sizeof(uint32_t), (i * 6) + k,
++            poly_load_index(in_ptr, in_range_el, id, in_el_size_B));
++      }
++   }
++}
++
+ /* Rewrites adjacency primitives to the lines or triangles they rasterize for
+  * draws without a GS. Restart must already be unrolled. */
+ KERNEL(1024)

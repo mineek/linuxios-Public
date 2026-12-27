@@ -1,0 +1,63 @@
+diff --git a/src/kosmickrisp/vulkan/kk_linuxios.c b/src/kosmickrisp/vulkan/kk_linuxios.c
+new file mode 100644
+index 00000000..0929e8a1
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_linuxios.c
+@@ -0,0 +1,45 @@
++/*
++ * What linuxios needs for its swapchains, besides Vulkan itself.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vk_fence.h"
++#include "vk_semaphore.h"
++#include "vk_sync_dummy.h"
++
++#include "kk_device.h"
++#include "kk_image.h"
++
++/* The MTLTexture behind a color image; valid as long as the image. */
++PUBLIC void *kk_linuxios_texture(VkImage _image);
++PUBLIC void *
++kk_linuxios_texture(VkImage _image)
++{
++   VK_FROM_HANDLE(kk_image, image, _image);
++   return image ? (void *)image->planes[0].mtl_handle : NULL;
++}
++
++/* An acquired image is ready at once: signal what the acquire has to signal,
++ * without going through a queue, which belongs to the application. */
++PUBLIC VkResult kk_linuxios_signal(VkDevice _device, VkSemaphore _semaphore,
++                                   VkFence _fence);
++PUBLIC VkResult
++kk_linuxios_signal(VkDevice _device, VkSemaphore _semaphore, VkFence _fence)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   VK_FROM_HANDLE(vk_semaphore, semaphore, _semaphore);
++   VK_FROM_HANDLE(vk_fence, fence, _fence);
++   VkResult result = VK_SUCCESS;
++
++   if (semaphore) {
++      vk_semaphore_reset_temporary(device, semaphore);
++      result = vk_sync_create(device, &vk_sync_dummy_type, 0, 0,
++                              &semaphore->temporary);
++   }
++   if (fence && result == VK_SUCCESS) {
++      vk_fence_reset_temporary(device, fence);
++      result = vk_sync_create(device, &vk_sync_dummy_type, 0, 0,
++                              &fence->temporary);
++   }
++   return result;
++}
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 6f848f90..c7656572 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -89,6 +89,7 @@ kk_files = files(
+   'kk_instance.h',
+   'kk_instance.c',
+   'kk_nir_lower_custom_border.c',
++  'kk_linuxios.c',
+   'kk_nir_lower_descriptors.c',
+   'kk_nir_lower_image_view_min_lod.c',
+   'kk_nir_lower_multiview.c',

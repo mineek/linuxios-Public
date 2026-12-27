@@ -1,0 +1,927 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f55905b..63ff677 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,7 @@ option(HAVE_TRACE "Set to ON to have Trace ability (needs libzydis-dev)" ${HAVE_
+ option(ZYDIS3 "Set to ON if you have trace and an old libzydis v3.x" ${ZYDIS3})
+ option(SAVE_MEM "Set to ON to build dynarec with some slower memory saving optimizations" ${SAVE_MEM})
+ option(NOLOADADDR "Set to ON to avoid fixing the load address of Box64" OFF)
++option(SIGNED_CODE "Set to ON for Linuxios, where generated code has to be signed" OFF)
+ option(NOGIT "Set to ON if not building from a git clone repo (like when building from a zip download from github)" ${NOGIT})
+ option(BAD_SIGNAL "Set to ON to activate the workaround for incoherent si_info on SIGSEGV" ${BAD_SIGNAL})
+ option(BAD_PKILL "Set to ON to activate the workaround for incoherent pthread_kill" ${BAD_PKILL})
+@@ -332,6 +333,9 @@ if(STATICBUILD)
+         add_definitions(-fno-stack-protector)
+     endif()
+ endif()
++if(SIGNED_CODE)
++    add_definitions(-DSIGNED_CODE)
++endif()
+ if(BOX32)
+     add_definitions(-DBOX32)
+     add_definitions(-Wno-address-of-packed-member)  #32bits might generated unaligned pointers
+@@ -1059,6 +1063,7 @@ endif()
+ if(DYNAREC)
+     set(DYNAREC_SRC
+         "${BOX64_ROOT}/src/dynarec/dynablock.c"
++        "${BOX64_ROOT}/src/dynarec/signed_code.c"
+         "${BOX64_ROOT}/src/dynarec/dynarec_native.c"
+         "${BOX64_ROOT}/src/dynarec/dynarec_native_functions.c"
+         "${BOX64_ROOT}/src/dynarec/dynacache_reloc.c"
+diff --git a/src/box64context.c b/src/box64context.c
+index e26beb4..855ef14 100644
+--- a/src/box64context.c
++++ b/src/box64context.c
+@@ -10,6 +10,7 @@
+ 
+ #include "os.h"
+ #include "box64context.h"
++#include "signed_code.h"
+ #include "debug.h"
+ #ifdef DYNAREC
+ #include "dynablock.h"
+@@ -142,6 +143,9 @@ static void atfork_child_box64context(void)
+     // Cancel FillBlock if needed
+     void CancelBlock64(int need_lock);
+     CancelBlock64(0);
++    #ifdef SIGNED_CODE
++    if(signed_code) sc_forked();
++    #endif
+     #endif
+ }
+ 
+diff --git a/src/core.c b/src/core.c
+index 9289dc1..0753f14 100644
+--- a/src/core.c
++++ b/src/core.c
+@@ -50,6 +50,7 @@
+ #include "core.h"
+ #include "env.h"
+ #include "dynacache.h"
++#include "signed_code.h"
+ #include "cleanup.h"
+ #include "freq.h"
+ #include "hostext.h"
+@@ -853,6 +854,10 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
+ 
+     LoadEnvVariables();
+     InitializeEnvFiles();
++#ifdef SIGNED_CODE
++    if(BOX64ENV(dynarec) && !sc_init())
++        SET_BOX64ENV(dynarec, 0);
++#endif
+ 
+     const char* prog = argv[1];
+     int nextarg = 1;
+@@ -1281,6 +1286,9 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
+         unsetenv("BOX64_ARG0");
+     }
+     FILE *f = fopen(my_context->fullpath, "rb");
++    #ifdef SIGNED_CODE
++    f = sc_relocatable(f, my_context->fullpath);
++    #endif
+     if(!f) {
+         printf_log(LOG_NONE, "Error: Cannot open %s\n", my_context->fullpath);
+         free_contextargv();
+diff --git a/src/custommem.c b/src/custommem.c
+index 943fed1..95a4f2e 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -30,6 +30,7 @@
+ #include "mypthread.h"
+ #ifdef DYNAREC
+ #include "dynablock.h"
++#include "signed_code.h"
+ #include "dynarec/dynablock_private.h"
+ #include "dynarec/native_lock.h"
+ #include "dynarec/dynarec_next.h"
+@@ -1694,6 +1695,13 @@ dynablock_t* FindDynablockFromNativeAddress(void* p)
+         return NULL;
+ 
+     uintptr_t addr = (uintptr_t)p;
++    #ifdef SIGNED_CODE
++    if(signed_code) {
++        int mine;
++        dynablock_t* db = sc_find(addr, &mine);
++        if(mine) return db;
++    }
++    #endif
+ 
+     blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);
+     if(bl) {
+@@ -1831,6 +1839,10 @@ void FreeDynarecMap(uintptr_t addr)
+ {
+     if(!addr)
+         return;
++    #ifdef SIGNED_CODE
++    if(signed_code && sc_free(addr))
++        return;
++    #endif
+ 
+ 
+     blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);
+@@ -1891,6 +1903,9 @@ void addDBFromAddressRange(uintptr_t addr, size_t size)
+ {
+     dynarec_log(LOG_DEBUG, "addDBFromAddressRange %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+     // mark existing blocks as unclean, to be sure...
++    #ifdef SIGNED_CODE
++    if(signed_code) sc_forget(addr, size);
++    #endif
+     uintptr_t start_addr = my_context?((addr<my_context->max_db_size)?0:(addr-my_context->max_db_size)):addr;
+     dynablock_t* db = NULL;
+     uintptr_t end = addr+size;
+@@ -1905,6 +1920,9 @@ void addDBFromAddressRange(uintptr_t addr, size_t size)
+ int cleanDBFromAddressRange(uintptr_t addr, size_t size, int destroy)
+ {
+     uintptr_t start_addr = my_context?((addr<my_context->max_db_size)?0:(addr-my_context->max_db_size)):addr;
++    #ifdef SIGNED_CODE
++    if(signed_code) sc_forget(addr, size);
++    #endif
+     dynarec_log(LOG_DEBUG, "cleanDBFromAddressRange %p/%p -> %p %s\n", (void*)addr, (void*)start_addr, (void*)(addr+size-1), destroy?((destroy==2)?"invalidCRC":"destroy"):"mark");
+     dynablock_t* db = NULL;
+     uintptr_t end = addr+size;
+@@ -3670,6 +3688,17 @@ static int needsWine64KBAlignment(void* addr)
+ #endif
+ EXPORT void* box_mmap(void *addr, size_t length, int prot, int flags, int fd, ssize_t offset)
+ {
++    #ifdef SIGNED_CODE
++    if((flags&MAP_32BIT) && box64_pagesize!=4096) {
++        // there is no memory below 4G on iOS; near each other is what matters
++        flags&=~MAP_32BIT;
++        void* near = ((prot&PROT_EXEC) && !(flags&MAP_FIXED)) ? sc_near(length) : NULL;
++        if(near) {
++            addr = near;
++            flags|=MAP_FIXED;
++        }
++    }
++    #endif
+     mutex_lock(&mutex_mmap);
+     if(prot&PROT_WRITE)
+         prot|=PROT_READ;    // PROT_READ is implicit with PROT_WRITE on i386
+@@ -3751,6 +3780,9 @@ EXPORT void* box_mmap(void *addr, size_t length, int prot, int flags, int fd, ss
+ 
+ EXPORT int box_munmap(void* addr, size_t length)
+ {
++    #ifdef SIGNED_CODE
++    if(sc_near_free(addr, length)) return 0;
++    #endif
+     int ret = InternalMunmap(addr, length);
+     return ret;
+ }
+diff --git a/src/dynarec/arm64/arm64_mapping.h b/src/dynarec/arm64/arm64_mapping.h
+index 21b3eab..3cdd418 100644
+--- a/src/dynarec/arm64/arm64_mapping.h
++++ b/src/dynarec/arm64/arm64_mapping.h
+@@ -8,6 +8,9 @@
+ 
+ #if defined(WOA) && defined(WOW64)
+ #define ARM64_GUEST_R8_REGNO 9
++#elif defined(SIGNED_CODE)
++// x18 is Darwin's
++#define ARM64_GUEST_R8_REGNO 9
+ #else
+ #define ARM64_GUEST_R8_REGNO 18
+ #endif
+@@ -127,7 +130,7 @@ p0-p3 are used to pass scalable predicate arguments to a subroutine and to retur
+ #define xCallRetSP xSP
+ 
+ // Convert an x86 register to native according to the register mapping
+-#ifdef WOA
++#if defined(WOA) || defined(SIGNED_CODE)
+ #define TO_NAT(A) ((A) == 8 ? xR8 : xRAX + (A))
+ #define IS_GPR(A) ((A) == xR8 || ((A) >= xRAX && (A) <= xRIP && (A) != 18))
+ #else
+diff --git a/src/dynarec/arm64/dynarec_arm64_00.c b/src/dynarec/arm64/dynarec_arm64_00.c
+index 2a43bad..75173f5 100644
+--- a/src/dynarec/arm64/dynarec_arm64_00.c
++++ b/src/dynarec/arm64/dynarec_arm64_00.c
+@@ -24,6 +24,7 @@
+ #include "arm64_printer.h"
+ #include "dynarec_arm64_private.h"
+ #include "dynarec_arm64_functions.h"
++#include "signed_code.h"
+ #include "../dynarec_helper.h"
+ 
+ int isSimpleWrapper(wrapper_t fun);
+@@ -3610,6 +3611,9 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+                     sse_purge07cache(dyn, ninst, x3);
+                     SMEND();
+                     tmp = isSimpleWrapper(*(wrapper_t*)(addr));
++                    #ifdef SIGNED_CODE
++                    if(tmp && signed_code && !sc_is_native(*(void**)(addr+8))) tmp = 0;
++                    #endif
+                     if(isRetX87Wrapper(*(wrapper_t*)(addr)))
+                         // return value will be on the stack, so the stack depth needs to be updated
+                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
+@@ -4461,6 +4465,9 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+                     sse_purge07cache(dyn, ninst, x3);
+                     if ((BOX64ENV(log) < 2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && dyn->insts[ninst].natcall) {
+                         tmp=isSimpleWrapper(*(wrapper_t*)(dyn->insts[ninst].natcall+2));
++                        #ifdef SIGNED_CODE
++                        if(tmp && signed_code && !sc_is_native(*(void**)(dyn->insts[ninst].natcall+2+8))) tmp = 0;
++                        #endif
+                     } else
+                         tmp=0;
+                     MESSAGE(LOG_DUMP, "Native Call to %s (retn=%d, simpleWrapper=%d)\n", GetBridgeName((void*)(dyn->insts[ninst].natcall - 1)) ?: GetNativeName(GetNativeFnc(dyn->insts[ninst].natcall - 1), 1), dyn->insts[ninst].retn, tmp);
+diff --git a/src/dynarec/arm64/updateflags_arm64.c b/src/dynarec/arm64/updateflags_arm64.c
+index 0bbcb7c..58732c0 100644
+--- a/src/dynarec/arm64/updateflags_arm64.c
++++ b/src/dynarec/arm64/updateflags_arm64.c
+@@ -18,6 +18,7 @@
+ #include "x64trace.h"
+ #include "dynablock.h"
+ #include "../dynablock_private.h"
++#include "signed_code.h"
+ 
+ #include "dynarec_native.h"
+ #include "../dynarec_arch.h"
+@@ -61,7 +62,13 @@ void* create_updateflags()
+     size_t native_size = (helper.native_size+7)&~7;   // round the size...
+     size_t sz = sizeof(void*) + native_size + helper.table64size*sizeof(uint64_t) + 4*sizeof(void*) +  0  +  0  +  0  + sizeof(dynablock_t) + 0;
+     //           dynablock_t*     block (arm insts)            table64               jmpnext code instsize arch callrets     dynablock      relocs
++    #ifdef SIGNED_CODE
++    void* meta = NULL;
++    void* actual_p = signed_code ? sc_alloc(sz-sizeof(dynablock_t), sizeof(dynablock_t), &meta)
++        : (void*)AllocDynarecMap((uintptr_t)&dummy_code, sz, 1);
++    #else
+     void* actual_p = (void*)AllocDynarecMap((uintptr_t)&dummy_code, sz, 1);   // arbitrary address
++    #endif
+     void* p = (void*)(((uintptr_t)actual_p) + sizeof(void*));
+     void* tablestart = p + native_size;
+     void* next = tablestart + helper.table64size*sizeof(uint64_t);
+@@ -74,6 +81,9 @@ void* create_updateflags()
+     }
+     helper.block = p;
+     dynablock_t* block = (dynablock_t*)(callrets+0);
++    #ifdef SIGNED_CODE
++    if(meta) block = meta;
++    #endif
+     memset(block, 0, sizeof(dynablock_t));
+     void* relocs = helper.need_reloc?(block+1):NULL;
+     // fill the block
+diff --git a/src/dynarec/dynablock.c b/src/dynarec/dynablock.c
+index a00e185..6b2572f 100644
+--- a/src/dynarec/dynablock.c
++++ b/src/dynarec/dynablock.c
+@@ -16,6 +16,7 @@
+ #include "x64trace.h"
+ #include "dynablock.h"
+ #include "dynablock_private.h"
++#include "signed_code.h"
+ #include "dynarec_private.h"
+ #include "alternate.h"
+ 
+@@ -367,6 +368,10 @@ void dynablock_leave_runtime(dynablock_t* db)
+ 
+ dynablock_t* CreateDBnoAlt(x64emu_t* emu, uintptr_t addr, int is32bits)
+ {
++    #ifdef SIGNED_CODE
++    if(signed_code && sc_is_queued(addr))
++        return NULL;    // the interpreter goes on until it is signed
++    #endif
+     #ifndef WIN32
+     static int critical_filled = 0;
+     static sigset_t critical_prot = {0};
+@@ -482,6 +487,19 @@ static dynablock_t* internalDBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int c
+             return block;
+         }
+     }
++    #ifdef SIGNED_CODE
++    if(signed_code) {
++        if(!sc_is_queued(addr)) {
++            ARCH_UPDATEFLAGS();     // before the block that needs it, and not in the middle of it
++            block = FillBlock64(addr, is32bits, MAX_INSTS, is_new, 0);
++            if(block) sc_queue(addr, block);
++        }
++        if(need_lock)
++            mutex_unlock(&my_context->mutex_dyndump);
++        pthread_sigmask(SIG_SETMASK, &old_sig, NULL);
++        return NULL;
++    }
++    #endif
+     #ifdef BOX64EC
+     // a fault while filling the block would leave mutex_dyndump locked, the interpreter raises it instead
+     block = Box64EC_IsExecutable(addr) ? FillBlock64(addr, is32bits, MAX_INSTS, is_new, 0) : NULL;
+diff --git a/src/dynarec/dynarec.c b/src/dynarec/dynarec.c
+index 7c56747..6ae7bb8 100644
+--- a/src/dynarec/dynarec.c
++++ b/src/dynarec/dynarec.c
+@@ -18,6 +18,7 @@
+ #include "alternate.h"
+ #ifdef DYNAREC
+ #include "dynablock.h"
++#include "signed_code.h"
+ #include "dynablock_private.h"
+ #include "bridge.h"
+ #include "dynarec_next.h"
+@@ -308,6 +309,16 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
+                 skip = 0;
+                 if (BOX64ENV(dynarec_test))
+                     emu->test.clean = 0;
++                #ifdef SIGNED_CODE
++                // To the next jump: a block per instruction would be too many
++                if(signed_code && !ACCESS_FLAG(F_TF)) {
++                    uintptr_t old;
++                    do {
++                        old = R_RIP;
++                        Run(emu, 1);
++                    } while(!emu->quit && !emu->fork && R_RIP>old && R_RIP-old<16 && !ACCESS_FLAG(F_TF));
++                } else
++                #endif
+                 Run(emu, 1);
+             } else {
+                 dynarec_log(LOG_DEBUG, "%04d|Running DynaRec Block @%p (%p) of %d x64 insts (hash=0x%x) emu=%p\n", GetTID(), (void*)R_RIP, block->block, block->isize, block->hash, emu);
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 3163b68..be64266 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -19,6 +19,7 @@
+ #include "x64trace.h"
+ #include "dynablock.h"
+ #include "dynablock_private.h"
++#include "signed_code.h"
+ #include "alternate.h"
+ 
+ #include "dynarec_native.h"
+@@ -524,6 +525,7 @@ int interblock_flags_needed(dynarec_native_t* dyn, uintptr_t addr, int is32bits)
+ 
+ dynablock_t* CreateEmptyBlock(uintptr_t addr, int is32bits, int is_new) {
+     size_t sz = JMPNEXT_SIZE + sizeof(dynablock_t);
++    if(signed_code) return NULL;   // the interpreter will do
+     void* actual_p = (void*)AllocDynarecMap(addr, sz, is_new);
+     void* p = actual_p + sizeof(void*);
+     if(actual_p==NULL) {
+@@ -598,13 +600,20 @@ static block_layout_t get_dynablock_layout(dynarec_native_t* dyn, size_t native_
+ 
+ static dynablock_t* alloc_block(dynarec_native_t* dyn, const block_layout_t* layout, uintptr_t entry, int is_new)
+ {
++    uint8_t* meta = NULL;
++    #ifdef SIGNED_CODE
++    uint8_t* buffer = signed_code ? sc_alloc(layout->instsize, layout->total - layout->instsize, (void**)&meta)
++        : (uint8_t*)AllocDynarecMap(entry, layout->total, is_new);
++    #else
+     uint8_t* buffer = (uint8_t*)AllocDynarecMap(entry, layout->total, is_new);
++    #endif
+     if(!buffer) {
+         dynarec_log(LOG_INFO, "AllocDynarecMap(%p, %zu) failed, canceling block\n", (void*)dyn->start, layout->total);
+         return NULL;
+     }
+ 
+-    dynablock_t* block = (dynablock_t*)(buffer + layout->dynablock);
++    meta = meta ? meta - layout->instsize : buffer;
++    dynablock_t* block = (dynablock_t*)(meta + layout->dynablock);
+     memset(block, 0, sizeof(*block));
+     block->x64_addr = (void*)dyn->start;
+     block->x64_readaddr = dyn->start;
+@@ -612,7 +621,7 @@ static dynablock_t* alloc_block(dynarec_native_t* dyn, const block_layout_t* lay
+     block->prefixsize = dyn->prefixsize;
+     block->table64 = buffer + layout->table64;
+     block->table64size = dyn->table64size;
+-    block->relocs = dyn->need_reloc ? buffer + layout->relocs : NULL;
++    block->relocs = dyn->need_reloc ? meta + layout->relocs : NULL;
+     *(dynablock_t**)buffer = block;
+     return block;
+ }
+@@ -620,14 +629,15 @@ static dynablock_t* alloc_block(dynarec_native_t* dyn, const block_layout_t* lay
+ static void* emit_block(dynarec_native_t* dyn, const block_layout_t* layout, uint8_t* buffer,
+                         int alternate, int is32bits, int inst_max)
+ {
++    uint8_t* meta = (uint8_t*)*(dynablock_t**)buffer - layout->dynablock;   // where the rest is, after the code or elsewhere
+     dyn->block = buffer + sizeof(void*);
+     dyn->native_start = (uintptr_t)dyn->block;
+     dyn->table64 = (uint64_t*)(buffer + layout->table64);
+     dyn->tablestart = (uintptr_t)dyn->table64;
+     dyn->jmp_next = (uintptr_t)(buffer + layout->jmpnext + sizeof(void*));
+-    dyn->instsize = (instsize_t*)(buffer + layout->instsize);
+-    dyn->relocs = dyn->need_reloc ? (uint32_t*)(buffer + layout->relocs) : NULL;
+-    dyn->callrets = (callret_t*)(buffer + layout->callrets);
++    dyn->instsize = (instsize_t*)(meta + layout->instsize);
++    dyn->relocs = dyn->need_reloc ? (uint32_t*)(meta + layout->relocs) : NULL;
++    dyn->callrets = (callret_t*)(meta + layout->callrets);
+     if(dyn->callret_size)
+         memcpy(dyn->callrets, dyn->workspace->callrets, dyn->callret_size * sizeof(callret_t));
+     dyn->callret_size = 0;
+@@ -646,7 +656,7 @@ static void* emit_block(dynarec_native_t* dyn, const block_layout_t* layout, uin
+     dyn->instsize = NULL;
+     dyn->predecessor = NULL;
+     size_t arch_size = layout->callrets - layout->arch;
+-    return arch_size ? ARCH_FILL(dyn, buffer + layout->arch, arch_size) : NULL;
++    return arch_size ? ARCH_FILL(dyn, meta + layout->arch, arch_size) : NULL;
+ }
+ 
+ static void fill_block_metadata(dynarec_native_t* dyn, dynablock_t* block, const block_layout_t* layout,
+@@ -654,8 +664,8 @@ static void fill_block_metadata(dynarec_native_t* dyn, dynablock_t* block, const
+ {
+     uint8_t* buffer = block->actual_block;
+     uint8_t* next = buffer + layout->jmpnext;
+-    block->instsize = (instsize_t*)(buffer + layout->instsize);
+-    block->size = layout->total;
++    block->instsize = (instsize_t*)((uint8_t*)block - layout->dynablock + layout->instsize);
++    block->size = signed_code ? layout->instsize : layout->total;
+     block->isize = dyn->size;
+     block->block = buffer + sizeof(void*);
+     block->jmpnext = next + sizeof(void*);
+diff --git a/src/dynarec/signed_code.c b/src/dynarec/signed_code.c
+new file mode 100644
+index 0000000..5cab6ce
+--- /dev/null
++++ b/src/dynarec/signed_code.c
+@@ -0,0 +1,401 @@
++// SPDX-License-Identifier: MIT
++#ifdef SIGNED_CODE
++#define _GNU_SOURCE
++#include <elf.h>
++#include <errno.h>
++#include <pthread.h>
++#include <semaphore.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "os.h"
++#include "debug.h"
++#include "box64context.h"
++#include "custommem.h"
++#include "dynablock.h"
++#include "dynablock_private.h"
++#include "dynarec_private.h"
++#include "rbtree.h"
++#include "signed_code.h"
++
++// The system call of Linuxios (runtime/native/late.h)
++#define CODE_SYSCALL 0x4c59
++enum { CODE_AVAILABLE, CODE_PUBLISH, CODE_IS_NATIVE };
++
++#define PAGE 0x4000ul
++#define AREA (16ul << 20)                   // address space taken at once
++
++int signed_code = 0;
++static int unsigned_ok = 0;                 // a forked child is interpreted, down to its last instruction
++
++typedef struct entry_s {
++    uint32_t    offs;                       // from the start of the area
++    uint32_t    size;
++    void*       data;                       // NULL if freed
++} entry_t;
++typedef struct area_s {
++    struct area_s* next;
++    uint8_t*    start;
++    size_t      size, used, published;
++    entry_t*    entries;                    // by address
++    int         count, cap;
++} area_t;
++static area_t* volatile areas;              // the first one is open; never freed
++
++typedef struct queued_s {
++    volatile uintptr_t addr;                // 0: free slot
++    uintptr_t   start, end;                 // the x64 code
++    dynablock_t* db;
++    volatile int state;                     // one of these
++} queued_t;
++enum { Q_WAITING, Q_FORGOTTEN, Q_LIVE };
++#define QUEUE 16384                         // a power of 2; open addressing
++static queued_t queue[QUEUE];
++static volatile int waiting;
++static int order[QUEUE], norder;            // slots in use
++static sem_t work;
++static pthread_t publisher;
++static int publisher_runs;
++
++int sc_init(void)
++{
++    long r = syscall(CODE_SYSCALL, CODE_AVAILABLE, 0, 0);
++    if(r<0) return 1;                       // an ordinary system
++    signed_code = r;
++    sem_init(&work, 0, 0);
++    return r;
++}
++
++FILE* sc_relocatable(FILE* f, const char* path)
++{
++    Elf64_Ehdr h;
++    if(!f) return f;
++    int fixed = fread(&h, sizeof(h), 1, f)==1 && !memcmp(h.e_ident, ELFMAG, SELFMAG) && h.e_machine==EM_X86_64 && h.e_type==ET_EXEC;
++    rewind(f);
++    if(!fixed || box64_pagesize==4096) return f;
++    const char* slash = strrchr(path, '/');
++    int dir = slash ? slash+1-path : 0;
++    char player[dir+sizeof("UnityPlayer.so")];
++    memcpy(player, path, dir);
++    strcpy(player+dir, "UnityPlayer.so");
++    FILE* unity = access(player, R_OK) ? NULL : fopen("/usr/lib/box64-x86_64-linux-gnu/unity-player", "rb");
++    if(unity) {
++        fclose(f);
++        return unity;
++    }
++    printf_log(LOG_NONE, "%s needs memory at fixed low addresses, which iOS does not have\n", path);
++    return f;
++}
++
++#define NEAR (256ul << 20)
++static uint8_t* near_start;                 // reserved at first use
++static uint8_t near_used[NEAR/PAGE];
++static pthread_mutex_t near_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++void* sc_near(size_t size)
++{
++    static size_t next = 0;
++    size_t n = (size+PAGE-1)/PAGE, all = NEAR/PAGE;
++    void* ret = NULL;
++    if(!n || n>all) return NULL;
++    pthread_mutex_lock(&near_mutex);
++    if(!near_start) {
++        void* p = InternalMmap(NULL, NEAR, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0);
++        if(p!=MAP_FAILED) near_start = p;
++    }
++    // onwards from the last one, then from the start
++    for(int pass=0; near_start && pass<2 && !ret; ++pass) {
++        size_t free = 0;
++        for(size_t i=pass?0:next; i<all && !ret; ++i) {
++            free = near_used[i] ? 0 : free+1;
++            if(free==n) {
++                next = i+1;
++                memset(near_used+next-n, 1, n);
++                ret = near_start+(next-n)*PAGE;
++            }
++        }
++    }
++    pthread_mutex_unlock(&near_mutex);
++    return ret;
++}
++
++int sc_near_free(void* addr, size_t size)
++{
++    uint8_t* p = addr;
++    if(!near_start || p<near_start || p>=near_start+NEAR || ((uintptr_t)p&(PAGE-1))) return 0;
++    size = (size+PAGE-1)&~(PAGE-1);
++    if(size>near_start+NEAR-p) return 0;
++    pthread_mutex_lock(&near_mutex);
++    if(InternalMmap(p, size, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED, -1, 0)==p)
++        memset(near_used+(p-near_start)/PAGE, 0, size/PAGE);
++    pthread_mutex_unlock(&near_mutex);
++    return 1;
++}
++
++int sc_is_native(void* addr) { return syscall(CODE_SYSCALL, CODE_IS_NATIVE, addr, 0) > 0; }
++
++// ---- memory --------------------------------------------------------------
++
++static area_t* new_area(size_t need)
++{
++    size_t size = need>AREA ? (need+PAGE-1)&~(PAGE-1) : AREA;
++    void* p = InternalMmap(NULL, size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_ANONYMOUS|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
++    if(p==MAP_FAILED) return NULL;
++    area_t* a = box_calloc(1, sizeof(area_t));
++    if(!a) { InternalMunmap(p, size); return NULL; }
++    setProtection_box((uintptr_t)p, size, PROT_READ|PROT_WRITE|PROT_EXEC);
++    a->start = p;
++    a->size = size;
++    a->next = areas;
++    areas = a;
++    return a;
++}
++
++void* sc_alloc(size_t code, size_t data, void** other)
++{
++    code = (code+15)&~15ul;
++    area_t* a = areas;
++    if(!a || a->used+code>a->size) {
++        // what is left in the old one still has to be signed
++        if(a && a->published<a->used && sc_publish_now()<0) return NULL;
++        if(!(a = new_area(code))) return NULL;
++    }
++    if(a->count==a->cap) {
++        // signal handlers search the old array without a lock, so it stays
++        int cap = a->cap ? a->cap*2 : 1024;
++        entry_t* e = box_malloc(cap*sizeof(entry_t));
++        if(!e) return NULL;
++        if(a->count) memcpy(e, a->entries, a->count*sizeof(entry_t));
++        a->entries = e;
++        a->cap = cap;
++    }
++    void* d = box_calloc(1, data+16);
++    if(!d) return NULL;
++    void* p = a->start+a->used;
++    a->entries[a->count] = (entry_t){a->used, code, d};
++    __sync_synchronize();
++    ++a->count;
++    a->used += code;
++    *other = d;
++    return p;
++}
++
++static entry_t* find_entry(uintptr_t addr, area_t** in)
++{
++    for(area_t* a = areas; a; a = a->next) {
++        if(addr<(uintptr_t)a->start || addr>=(uintptr_t)a->start+a->size) continue;
++        if(in) *in = a;
++        uint32_t offs = addr-(uintptr_t)a->start;
++        int lo = 0, hi = a->count;
++        entry_t* e = a->entries;
++        while(lo<hi) {
++            int mid = (lo+hi)/2;
++            if(e[mid].offs<=offs) lo = mid+1; else hi = mid;
++        }
++        return (lo && offs<e[lo-1].offs+e[lo-1].size) ? &e[lo-1] : NULL;
++    }
++    return NULL;
++}
++
++int sc_free(uintptr_t code)
++{
++    area_t* a = NULL;
++    entry_t* e = find_entry(code, &a);
++    if(!a) return 0;
++    if(e && e->data) {
++        void* d = e->data;
++        e->data = NULL;
++        box_free(d);
++        // the last one, which was given up on
++        if(e==&a->entries[a->count-1] && e->offs>=a->published) {
++            --a->count;
++            a->used = e->offs;
++        }
++    }
++    return 1;
++}
++
++dynablock_t* sc_find(uintptr_t addr, int* mine)
++{
++    area_t* a = NULL;
++    entry_t* e = find_entry(addr, &a);
++    *mine = a!=NULL;
++    return (e && e->data) ? *(dynablock_t**)(a->start+e->offs) : NULL;
++}
++
++// ---- signing ---------------------------------------------------------------
++
++static int publish(area_t* a, size_t from, size_t to)
++{
++    if(unsigned_ok) return 0;
++    int olderr = errno;
++    long r = syscall(CODE_SYSCALL, CODE_PUBLISH, a->start+from, to-from);
++    if(r<0) printf_log(LOG_NONE, "Generated code %p-%p was not signed (%d)\n", a->start+from, a->start+to, errno);
++    errno = olderr;
++    return r<0 ? -1 : 0;
++}
++
++// Ends the open pages. Returns what is to be signed.
++static area_t* seal(size_t* from, size_t* to)
++{
++    area_t* a = areas;
++    if(!a || a->used==a->published) return NULL;
++    *from = a->published;
++    *to = a->published = a->used = (a->used+PAGE-1)&~(PAGE-1);
++    return a;
++}
++
++int sc_publish_now(void)
++{
++    size_t from, to;
++    area_t* a = seal(&from, &to);
++    return a ? publish(a, from, to) : 0;
++}
++
++static unsigned slot_of(uintptr_t addr) { return (addr*0x9e3779b97f4a7c15ul)>>50; }
++
++int sc_is_queued(uintptr_t addr)
++{
++    if(!waiting) return 0;
++    for(unsigned i = slot_of(addr), n = 0; n<QUEUE; ++n, i = (i+1)&(QUEUE-1)) {
++        uintptr_t at = queue[i].addr;
++        if(at==addr) return queue[i].state==Q_WAITING;
++        if(!at) return 0;
++    }
++    return 0;
++}
++
++void sc_forget(uintptr_t addr, size_t size)
++{
++    if(!waiting) return;
++    for(int i=0; i<QUEUE; ++i)
++        if(queue[i].addr && queue[i].start<addr+size && addr<queue[i].end)
++            __sync_bool_compare_and_swap(&queue[i].state, Q_WAITING, Q_FORGOTTEN);
++}
++
++static void drop(dynablock_t* db)
++{
++    db->gone = 1;
++    db->done = 0;
++    sc_free((uintptr_t)db->actual_block);
++}
++
++static void go_live(queued_t* q)
++{
++    dynablock_t* db = q->db;
++    if(q->state!=Q_WAITING || !addJumpTableIfDefault64((void*)q->addr, (db->dirty || db->always_test)?db->jmpnext:db->block)) {
++        drop(db);
++        return;
++    }
++    db->dirty = 0;
++    if(db->x64_size) {
++        if(db->x64_size>my_context->max_db_size)
++            my_context->max_db_size = db->x64_size;
++        db->done = 1;
++        rb_inc(my_context->db_sizes, db->x64_size, db->x64_size+1);
++    }
++    // it can have been forgotten just now, when it was not in the table yet
++    if(!__sync_bool_compare_and_swap(&q->state, Q_WAITING, Q_LIVE))
++        FreeDynablock(db, 0, 1);
++}
++
++static void* publisher_main(void* arg)
++{
++    (void)arg;
++    long pause = 2000;
++    for(;;) {
++        while(sem_wait(&work)<0);
++        usleep(pause);                      // more will come
++        while(!sem_trywait(&work));
++        struct timespec t0, t1;
++        clock_gettime(CLOCK_MONOTONIC, &t0);
++        mutex_lock(&my_context->mutex_dyndump);
++        size_t from, to;
++        area_t* a = seal(&from, &to);
++        int n = norder;
++        mutex_unlock(&my_context->mutex_dyndump);
++        int ok = !a || !publish(a, from, to);
++        clock_gettime(CLOCK_MONOTONIC, &t1);
++        mutex_lock(&my_context->mutex_dyndump);
++        for(int i=0; i<n; ++i) {
++            queued_t* q = &queue[order[i]];
++            if(ok) go_live(q); else drop(q->db);
++        }
++        // the hash table is only consistent when it is rebuilt
++        static queued_t rest[QUEUE];
++        int nrest = 0;
++        for(int i=n; i<norder; ++i) rest[nrest++] = queue[order[i]];
++        for(int i=0; i<norder; ++i) queue[order[i]].addr = 0;
++        norder = 0;
++        waiting = nrest;
++        for(int i=0; i<nrest; ++i) {
++            unsigned s = slot_of(rest[i].addr);
++            while(queue[s].addr) s = (s+1)&(QUEUE-1);
++            queue[s].start = rest[i].start;
++            queue[s].end = rest[i].end;
++            queue[s].db = rest[i].db;
++            queue[s].state = Q_FORGOTTEN;   // until it is complete; a change in between is caught by the hash
++            __sync_synchronize();
++            queue[s].addr = rest[i].addr;
++            queue[s].state = rest[i].state;
++            if(rest[i].db->hash!=X31_hash_code((void*)rest[i].start, rest[i].end-rest[i].start)) queue[s].state = Q_FORGOTTEN;
++            order[norder++] = s;
++        }
++        mutex_unlock(&my_context->mutex_dyndump);
++        dynarec_log(LOG_INFO, "Signed %d blocks, %zd KB in %ld us\n", n, a?(ssize_t)(to-from)/1024:0, (t1.tv_sec-t0.tv_sec)*1000000+(t1.tv_nsec-t0.tv_nsec)/1000);
++        // spend at most a part of the time on this
++        long took = (t1.tv_sec-t0.tv_sec)*1000000+(t1.tv_nsec-t0.tv_nsec)/1000;
++        pause = took*2<2000 ? 2000 : took*2>50000 ? 50000 : took*2;
++    }
++    return NULL;
++}
++
++void sc_queue(uintptr_t addr, dynablock_t* db)
++{
++    if(!publisher_runs) {
++        sigset_t all, old;
++        sigfillset(&all);
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, 256*1024);
++        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++        pthread_sigmask(SIG_SETMASK, &all, &old);
++        publisher_runs = !pthread_create(&publisher, &attr, publisher_main, NULL);
++        pthread_sigmask(SIG_SETMASK, &old, NULL);
++        pthread_attr_destroy(&attr);
++    }
++    if(!publisher_runs || norder>=QUEUE/2) {
++        drop(db);                           // try again later
++        return;
++    }
++    unsigned s = slot_of(addr);
++    while(queue[s].addr) s = (s+1)&(QUEUE-1);
++    queue[s].start = (uintptr_t)db->x64_readaddr;
++    queue[s].end = (uintptr_t)db->x64_readaddr+db->x64_size;
++    queue[s].db = db;
++    queue[s].state = Q_WAITING;
++    __sync_synchronize();
++    queue[s].addr = addr;
++    order[norder++] = s;
++    waiting = norder;
++    sem_post(&work);
++}
++
++void sc_forked(void)
++{
++    if(!syscall(CODE_SYSCALL, CODE_AVAILABLE, 0, 0)) unsigned_ok = 1;
++    // the thread is gone, and so is what it was about to do
++    publisher_runs = 0;
++    for(int i=0; i<norder; ++i) queue[order[i]].addr = 0;
++    norder = 0;
++    waiting = 0;
++    sem_init(&work, 0, 0);
++    area_t* a = areas;
++    if(a) a->used = a->published;
++}
++#endif
+diff --git a/src/include/env.h b/src/include/env.h
+index bbfbaff..118417d 100644
+--- a/src/include/env.h
++++ b/src/include/env.h
+@@ -189,6 +189,12 @@ extern char* ftrace_name;
+ #define ENVSUPER4() \
+     INTEGER(BOX64_DYNACACHE, dynacache, 1, 0, 2, 0, 0)
+ #endif
++#ifdef SIGNED_CODE
++// signed code cannot be changed, which call/ret optimisations do
++#undef ENVSUPER4
++#define ENVSUPER4() \
++    INTEGER(BOX64_DYNACACHE, dynacache, 0, 0, 0, 0, 0)
++#endif
+ 
+ #if !defined(_WIN32) || defined(BOX64EC)
+ #define ENVSUPER5() \
+@@ -197,6 +203,11 @@ extern char* ftrace_name;
+ #define ENVSUPER5() \
+     INTEGER(BOX64_DYNAREC_CALLRET, dynarec_callret, 0, 0, 3, 1, 2)
+ #endif
++#ifdef SIGNED_CODE
++#undef ENVSUPER5
++#define ENVSUPER5() \
++    INTEGER(BOX64_DYNAREC_CALLRET, dynarec_callret, 0, 0, 0, 1, 2)
++#endif
+ 
+ 
+ #define ENVSUPER() \
+diff --git a/src/include/signed_code.h b/src/include/signed_code.h
+new file mode 100644
+index 0000000..b0fc9ab
+--- /dev/null
++++ b/src/include/signed_code.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: MIT
++// Generated code on a system that only runs signed code (Linuxios on iOS).
++//
++// Such a system can sign code at run time, in whole pages that never change
++// again. So here the native instructions of a block live apart from its other
++// data, new blocks are collected for some milliseconds, and a thread has them
++// signed together. Until then the interpreter runs what the block is for.
++#ifndef __SIGNED_CODE_H_
++#define __SIGNED_CODE_H_
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++
++typedef struct dynablock_s dynablock_t;
++
++#ifdef SIGNED_CODE
++extern int signed_code;                     // is this such a system?
++// Finds out. Returns 0 if generated code cannot run at all.
++int sc_init(void);
++// Room for the code of a block, and separately for its other data. Both are
++// released through the address of the code. Needs mutex_dyndump.
++void* sc_alloc(size_t code, size_t data, void** other);
++int sc_free(uintptr_t code);                // 0 if it is not from here
++dynablock_t* sc_find(uintptr_t addr, int* mine);
++// The block is complete: let addr lead to it when it is signed. Needs mutex_dyndump.
++void sc_queue(uintptr_t addr, dynablock_t* db);
++int sc_is_queued(uintptr_t addr);
++// The x64 code in this range changed or went away.
++void sc_forget(uintptr_t addr, size_t size);
++// Sign everything allocated so far, now. Needs mutex_dyndump or a single thread.
++int sc_publish_now(void);
++// Can generated code branch there?
++int sc_is_native(void* addr);
++// A place for executable memory that was asked for with MAP_32BIT. Programs take
++// it that code in such memory can call each other; Mono wants it within 1G.
++// It is reserved already, map over it. NULL if there is none.
++void* sc_near(size_t size);
++int sc_near_free(void* addr, size_t size);  // instead of munmap. 0 if it is not from here
++void sc_forked(void);                       // in the child
++// iOS has no memory at the fixed addresses of a program that is not position
++// independent. The one of a Unity game only calls its library, and has a
++// replacement. Returns the file to load, and says so if there is none.
++FILE* sc_relocatable(FILE* f, const char* path);
++#else
++#define signed_code 0
++#endif
++#endif
+diff --git a/src/tools/env.c b/src/tools/env.c
+index 389fa17..8a5c2b5 100644
+--- a/src/tools/env.c
++++ b/src/tools/env.c
+@@ -272,6 +272,10 @@ static void applyCustomRules()
+         }
+     }
+ 
++#ifdef SIGNED_CODE
++    SET_BOX64ENV(dynarec_callret, 0);       // the profiles set it
++#endif
++
+     if (box64env.maxcpu == 0 || (box64env.new_maxcpu < box64env.maxcpu)) {
+         box64env.maxcpu = box64env.new_maxcpu;
+         if (box64env.maxcpu && box64_sysinfo.ncpu > (uint64_t)box64env.maxcpu) {

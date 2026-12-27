@@ -1,0 +1,39 @@
+#!/bin/sh
+# apply-setup LANG LAYOUT TIMEZONE USER NAME light|dark, password on stdin.
+set -e
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+lang=$1 layout=$2 zone=$3 user=$4 name=$5 theme=$6
+IFS= read -r password
+[ -n "$password" ]
+
+if [ "$lang" != en_US ]; then
+    grep -q "^$lang.UTF-8 " /etc/locale.gen || echo "$lang.UTF-8 UTF-8" >> /etc/locale.gen
+    locale-gen >/dev/null
+fi
+printf 'LANG=%s.UTF-8\n' "$lang" > /etc/default/locale
+ln -sf "/usr/share/zoneinfo/$zone" /etc/localtime
+echo "$zone" > /etc/timezone
+printf 'XKBMODEL="pc105"\nXKBLAYOUT="%s"\n' "$layout" > /etc/default/keyboard
+
+if ! id "$user" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash --comment "$name" "$user"
+fi
+for g in sudo audio video plugdev netdev; do
+    ! getent group $g >/dev/null || usermod -aG $g "$user"
+done
+printf '%s:%s\n' "$user" "$password" | chpasswd
+
+home=$(getent passwd "$user" | cut -d: -f6)
+install -d -o "$user" -g "$user" "$home/.config"
+printf '[Layout]\nLayoutList=%s\nUse=true\n' "$layout" > "$home/.config/kxkbrc"
+printf '[Formats]\nLANG=%s.UTF-8\n' "$lang" > "$home/.config/plasma-localerc"
+if [ "$theme" = dark ]; then
+    printf '[KDE]\nLookAndFeelPackage=org.kde.breezedark.desktop\n\n[General]\nColorScheme=BreezeDark\n\n[Icons]\nTheme=breeze-dark\n' > "$home/.config/kdeglobals"
+    cat /usr/share/color-schemes/BreezeDark.colors | awk '/^\[General\]/{skip=1;next} /^\[/{skip=0} !skip' >> "$home/.config/kdeglobals"
+    printf '[Theme]\nname=breeze-dark\n' > "$home/.config/plasmarc"
+fi
+chown -R "$user:$user" "$home/.config"
+mkdir -p /var/lib/linuxios
+echo "$user" > /var/lib/linuxios/user.new
+sync
+mv /var/lib/linuxios/user.new /var/lib/linuxios/user
